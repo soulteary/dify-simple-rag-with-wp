@@ -1,0 +1,56 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestEndpoint(t *testing.T) {
+	for _, tt := range []struct {
+		method, path, body string
+		status             int
+		want               string
+	}{
+		{"HEAD", "/new-api-for-dify", "", 404, "404 page not found"},
+		{"POST", "/missing", "", 404, "404 page not found"},
+		{"POST", "/new-api-for-dify", "{", 400, `{"error":"unexpected EOF"}`},
+		{"POST", "/new-api-for-dify", "{}", 400, `{"error":"missing article id"}`},
+		{"POST", "/new-api-for-dify", `{"params":{"inputs":{"article":1}}}`, 500, ""},
+	} {
+		w := httptest.NewRecorder()
+		serveDify(w, httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body)))
+		if w.Code != tt.status || w.Body.String() != tt.want {
+			t.Errorf("%s %s %s: %d %q", tt.method, tt.path, tt.body, w.Code, w.Body.String())
+		}
+	}
+	w := httptest.NewRecorder()
+	serveDify(w, httptest.NewRequest("POST", "/new-api-for-dify/?q=x", nil))
+	if w.Code != 307 || w.Header().Get("Location") != "/new-api-for-dify?q=x" {
+		t.Fatalf("redirect %d %v", w.Code, w.Header())
+	}
+}
+
+type upstreamFunc func(*http.Request) (*http.Response, error)
+
+func (f upstreamFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func TestQuery(t *testing.T) {
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	http.DefaultTransport = upstreamFunc(func(r *http.Request) (*http.Response, error) {
+
+		if r.Method != "GET" || r.URL.Query().Get("rest_route") != "/wp/v2/posts/42" {
+			t.Fatal(r.Method, r.URL)
+		}
+		body := `{"content":{"rendered":"<p>Hello</p>"}}`
+
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	w := httptest.NewRecorder()
+	serveDify(w, httptest.NewRequest("POST", "/new-api-for-dify", strings.NewReader(`{"params":{"inputs":{"article":"42"},"query":"test"}}`)))
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/json; charset=utf-8" || w.Body.String() != `{"flagged":true,"action":"overrided","inputs":{"article":"Hello"},"query":"test"}` {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}
